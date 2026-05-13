@@ -2,7 +2,7 @@
 
 Unity Auto Reload is a small Editor utility for projects where Unity misses external file changes. It watches files under `Assets/` and can call `AssetDatabase.Refresh()` automatically.
 
-This package was created after I ran into an issue on Unity 6.3 while using an Arch-based Linux distro: script and CSV edits made from an external editor were not always picked up by Unity automatically, even though pressing `Ctrl+R` in Unity refreshed them immediately.
+This package was created after I ran into an issue on Unity 6.3 while using an Arch-based Linux distro: script and CSV edits made from external editors were not being picked up by Unity automatically
 
 It was built for Linux workflows where Unity's automatic refresh can miss changes from external editors, but the tool is configurable and defaults off on non-Linux platforms.
 
