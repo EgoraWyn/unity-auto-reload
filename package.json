@@ -1,0 +1,18 @@
+{
+  "name": "com.ege-mert.unity-auto-reload",
+  "version": "0.1.0",
+  "displayName": "Unity Auto Reload",
+  "description": "Editor utility for refreshing Unity when external file changes are missed, especially on Linux workflows.",
+  "unity": "2021.3",
+  "keywords": [
+    "editor",
+    "refresh",
+    "reload",
+    "linux",
+    "filesystem"
+  ],
+  "author": {
+    "name": "Ege-Mert",
+    "url": "https://github.com/Ege-Mert"
+  }
+}
