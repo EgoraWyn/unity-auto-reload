@@ -29,9 +29,16 @@ namespace UnityAutoReload.Editor
         private const string UsePollingFallbackPreferenceKey = PreferencePrefix + "UsePollingFallback";
         private const string ScanIntervalPreferenceKey = PreferencePrefix + "ScanIntervalSeconds";
         private const string SettleDelayPreferenceKey = PreferencePrefix + "SettleDelaySeconds";
+        private const string LastTimestampSessionKey = PreferencePrefix + "LastKnownTimestamp";
         private const string DefaultCustomExtensions = ".cs;.asmdef;.asmref;.rsp;.csv;.json;.txt";
         private const double DefaultScanIntervalSeconds = 1.0d;
         private const double DefaultSettleDelaySeconds = 0.75d;
+        private const double WatcherRestartDelaySeconds = 2.0d;
+        private const int MaxWatcherRestartAttempts = 3;
+
+        // inotify drops events once the kernel buffer fills. The 8 KB default overflows easily on a
+        // whole-Assets recursive watch during branch switches or bulk imports.
+        private const int WatcherBufferSize = 64 * 1024;
         private const int EnabledMenuPriority = 0;
         private const int ScopeMenuPriority = 20;
         private const int RespectUnityAutoRefreshMenuPriority = 40;
@@ -52,17 +59,48 @@ namespace UnityAutoReload.Editor
 
         private static double _nextScanTime;
         private static double _pendingRefreshTime = -1.0d;
+        private static double _watcherRestartTime = -1.0d;
         private static long _lastKnownTimestamp;
         private static FileSystemWatcher _fileSystemWatcher;
         private static volatile bool _fileSystemChangeDetected;
+        private static volatile bool _watcherFailed;
+        private static bool _catchUpScanPending;
+        private static int _watcherRestartAttempts;
+        private static bool _pollingForcedByWatcherLoss;
+
+        // Watcher callbacks arrive on a background thread, where Unity APIs (EditorPrefs included)
+        // are illegal. These snapshots let the callback filter paths without touching the editor.
+        private static volatile int _watchedScope;
+        private static volatile string[] _watchedExtensions;
 
         static UnityAutoReload()
         {
-            _lastKnownTimestamp = GetLatestTimestamp();
+            CacheWatchConfiguration();
+
+            // A domain reload leaves a blind window: the watcher is disposed before it and the fresh
+            // static state cannot see what changed meanwhile. Carry the baseline across and rescan
+            // once, otherwise saves made during a compile are silently swallowed by both paths.
+            string persistedTimestamp = SessionState.GetString(LastTimestampSessionKey, string.Empty);
+            if (long.TryParse(persistedTimestamp, out long restoredTimestamp))
+            {
+                _lastKnownTimestamp = restoredTimestamp;
+                _catchUpScanPending = true;
+            }
+            else
+            {
+                _lastKnownTimestamp = GetLatestTimestamp();
+            }
+
             SetupFileWatcher();
             EditorApplication.update += OnEditorUpdate;
-            AssemblyReloadEvents.beforeAssemblyReload += DisposeFileWatcher;
+            AssemblyReloadEvents.beforeAssemblyReload += OnBeforeAssemblyReload;
             EditorApplication.quitting += DisposeFileWatcher;
+        }
+
+        private static void OnBeforeAssemblyReload()
+        {
+            SessionState.SetString(LastTimestampSessionKey, _lastKnownTimestamp.ToString());
+            DisposeFileWatcher();
         }
 
         [MenuItem(MenuRoot + "Enabled", false, EnabledMenuPriority)]
@@ -119,7 +157,7 @@ namespace UnityAutoReload.Editor
         [MenuItem(MenuRoot + "Use Polling Fallback", false, UsePollingFallbackMenuPriority)]
         private static void ToggleUsePollingFallback()
         {
-            ToggleBool(UsePollingFallbackPreferenceKey, false);
+            ToggleBool(UsePollingFallbackPreferenceKey, DefaultUsePollingFallback);
             ResetMonitoring();
         }
 
@@ -290,12 +328,16 @@ namespace UnityAutoReload.Editor
             }
         }
 
+        // File events are exactly what is unreliable on the Linux editor, so the backup path is on by
+        // default there. Other platforms keep it off; their watcher is dependable enough.
+        private static bool DefaultUsePollingFallback => Application.platform == RuntimePlatform.LinuxEditor;
+
         internal static bool UsePollingFallback
         {
-            get => EditorPrefs.GetBool(UsePollingFallbackPreferenceKey, false);
+            get => EditorPrefs.GetBool(UsePollingFallbackPreferenceKey, DefaultUsePollingFallback);
             set
             {
-                if (EditorPrefs.GetBool(UsePollingFallbackPreferenceKey, false) == value)
+                if (EditorPrefs.GetBool(UsePollingFallbackPreferenceKey, DefaultUsePollingFallback) == value)
                 {
                     return;
                 }
@@ -330,12 +372,28 @@ namespace UnityAutoReload.Editor
 
         internal static void ResetMonitoring()
         {
+            CacheWatchConfiguration();
             DisposeFileWatcher();
             SetupFileWatcher();
             _lastKnownTimestamp = GetLatestTimestamp();
             _pendingRefreshTime = -1.0d;
+            _watcherRestartTime = -1.0d;
             _fileSystemChangeDetected = false;
+            _watcherFailed = false;
+            _catchUpScanPending = false;
+            _watcherRestartAttempts = 0;
+            _pollingForcedByWatcherLoss = false;
             _nextScanTime = 0.0d;
+        }
+
+        // Must run on the main thread. Everything the watcher callback needs is copied here.
+        private static void CacheWatchConfiguration()
+        {
+            RefreshScope scope = CurrentScope;
+            _watchedScope = (int)scope;
+            _watchedExtensions = scope == RefreshScope.CustomExtensions
+                ? GetCustomExtensionSet().ToArray()
+                : ScriptExtensions;
         }
 
         private static void SetScope(RefreshScope scope)
@@ -364,27 +422,66 @@ namespace UnityAutoReload.Editor
                 MarkDirty();
             }
 
+            // A dead watcher raises nothing and never recovers on its own, so rebuild it and rescan
+            // to recover whatever it missed while it was down.
+            if (_watcherFailed)
+            {
+                _watcherFailed = false;
+                _catchUpScanPending = true;
+                DisposeFileWatcher();
+
+                if (_watcherRestartAttempts < MaxWatcherRestartAttempts)
+                {
+                    _watcherRestartAttempts++;
+                    _watcherRestartTime = now + WatcherRestartDelaySeconds;
+                }
+                else if (!_pollingForcedByWatcherLoss)
+                {
+                    // Out of retries: stay on polling rather than retrying (and logging) forever.
+                    _pollingForcedByWatcherLoss = true;
+                    _watcherRestartTime = -1.0d;
+                    Debug.LogWarning(
+                        "Editor auto refresh: file watcher kept failing, falling back to polling. "
+                        + "This is usually the inotify watch limit (fs.inotify.max_user_watches).");
+                }
+            }
+
+            if (_watcherRestartTime > 0.0d && now >= _watcherRestartTime)
+            {
+                _watcherRestartTime = -1.0d;
+                SetupFileWatcher();
+            }
+
+            // The catch-up scan runs even with polling off; it is the only way to see edits made
+            // during the domain reload or a watcher outage.
+            bool pollingActive = UsePollingFallback || _pollingForcedByWatcherLoss;
+            bool shouldScan = _catchUpScanPending || (pollingActive && now >= _nextScanTime);
+
             if (now >= _nextScanTime)
             {
                 _nextScanTime = now + ScanIntervalSeconds;
+            }
 
-                if (UsePollingFallback)
+            if (shouldScan)
+            {
+                _catchUpScanPending = false;
+                long latestTimestamp = GetLatestTimestamp();
+
+                if (latestTimestamp > _lastKnownTimestamp)
                 {
-                    long latestTimestamp = GetLatestTimestamp();
-
-                    if (latestTimestamp > _lastKnownTimestamp)
-                    {
-                        _lastKnownTimestamp = latestTimestamp;
-                        MarkDirty();
-                    }
+                    _lastKnownTimestamp = latestTimestamp;
+                    MarkDirty();
                 }
             }
 
             if (_pendingRefreshTime > 0.0d && now >= _pendingRefreshTime)
             {
                 _pendingRefreshTime = -1.0d;
-                RefreshAssetDatabase();
+
+                // Baseline before refreshing: a script refresh can reload the domain inside this
+                // call and never return, which would otherwise leave the baseline stale.
                 _lastKnownTimestamp = GetLatestTimestamp();
+                RefreshAssetDatabase();
             }
         }
 
@@ -451,6 +548,7 @@ namespace UnityAutoReload.Editor
                 _fileSystemWatcher = new FileSystemWatcher(Path.GetFullPath("Assets"))
                 {
                     IncludeSubdirectories = true,
+                    InternalBufferSize = WatcherBufferSize,
                     NotifyFilter = NotifyFilters.LastWrite
                         | NotifyFilters.FileName
                         | NotifyFilters.DirectoryName
@@ -461,17 +559,33 @@ namespace UnityAutoReload.Editor
                 _fileSystemWatcher.Created += OnFileSystemEvent;
                 _fileSystemWatcher.Deleted += OnFileSystemEvent;
                 _fileSystemWatcher.Renamed += OnRenamedFileSystemEvent;
+                _fileSystemWatcher.Error += OnFileSystemError;
                 _fileSystemWatcher.EnableRaisingEvents = true;
             }
             catch (Exception exception)
             {
                 Debug.LogWarning($"Editor auto refresh could not start file watcher: {exception.Message}");
+                _watcherFailed = true;
             }
+        }
+
+        private static void OnFileSystemError(object sender, ErrorEventArgs args)
+        {
+            _watcherFailed = true;
         }
 
         private static void OnRenamedFileSystemEvent(object sender, RenamedEventArgs args)
         {
-            if (ShouldWatchPath(args.FullPath) || ShouldWatchPath(args.OldFullPath))
+            // An exception escaping a watcher callback tears down its dispatch thread for good, so
+            // nothing may propagate out of here.
+            try
+            {
+                if (ShouldWatchPath(args.FullPath) || ShouldWatchPath(args.OldFullPath))
+                {
+                    _fileSystemChangeDetected = true;
+                }
+            }
+            catch (Exception)
             {
                 _fileSystemChangeDetected = true;
             }
@@ -479,7 +593,14 @@ namespace UnityAutoReload.Editor
 
         private static void OnFileSystemEvent(object sender, FileSystemEventArgs args)
         {
-            if (ShouldWatchPath(args.FullPath))
+            try
+            {
+                if (ShouldWatchPath(args.FullPath))
+                {
+                    _fileSystemChangeDetected = true;
+                }
+            }
+            catch (Exception)
             {
                 _fileSystemChangeDetected = true;
             }
@@ -512,16 +633,20 @@ namespace UnityAutoReload.Editor
                 return false;
             }
 
-            RefreshScope scope = CurrentScope;
-            if (scope == RefreshScope.AllAssets)
+            // Reads only the cached snapshot: this runs on the watcher's background thread too,
+            // where touching EditorPrefs throws and kills event dispatch for the rest of the session.
+            if (_watchedScope == (int)RefreshScope.AllAssets)
+            {
+                return true;
+            }
+
+            string[] extensions = _watchedExtensions;
+            if (extensions == null)
             {
                 return true;
             }
 
             string extension = Path.GetExtension(path);
-            string[] extensions = scope == RefreshScope.ScriptsOnly
-                ? ScriptExtensions
-                : GetCustomExtensionSet().ToArray();
 
             return extensions.Any(candidate => string.Equals(candidate, extension, StringComparison.OrdinalIgnoreCase));
         }
@@ -547,11 +672,20 @@ namespace UnityAutoReload.Editor
                 return;
             }
 
-            _fileSystemWatcher.EnableRaisingEvents = false;
+            try
+            {
+                _fileSystemWatcher.EnableRaisingEvents = false;
+            }
+            catch (Exception)
+            {
+                // A watcher that already failed can throw here; the dispose below still cleans up.
+            }
+
             _fileSystemWatcher.Changed -= OnFileSystemEvent;
             _fileSystemWatcher.Created -= OnFileSystemEvent;
             _fileSystemWatcher.Deleted -= OnFileSystemEvent;
             _fileSystemWatcher.Renamed -= OnRenamedFileSystemEvent;
+            _fileSystemWatcher.Error -= OnFileSystemError;
             _fileSystemWatcher.Dispose();
             _fileSystemWatcher = null;
         }

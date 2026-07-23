@@ -51,11 +51,22 @@ Tools > Unity Auto Reload > Settings
 Recommended defaults:
 
 - `Use File Watcher`: on
-- `Use Polling Fallback`: off unless file events are unreliable
+- `Use Polling Fallback`: on for Linux (the default there), off elsewhere
 - `Refresh Scope`: `Scripts Only` for code workflows
 - `Refresh Scope`: `Custom Extensions` for CSV/table workflows
 
 For CSV/data iteration, use the `CSV/Data Editing` preset.
+
+## Troubleshooting
+
+If refreshes are missed intermittently:
+
+- Check the console for `file watcher kept failing`. That points at the inotify watch limit; raise it with
+  `sudo sysctl fs.inotify.max_user_watches=524288` (persist it in `/etc/sysctl.d/`).
+- Leave `Use Polling Fallback` on. It is the only path that survives a dead watcher, and the refresh
+  still happens within `Polling Interval + Settle Delay`.
+- Edits saved *during* a compile are picked up by the catch-up scan that runs right after the domain
+  reload, so they no longer need a second save to register.
 
 ## Notes
 
