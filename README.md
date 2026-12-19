@@ -28,7 +28,7 @@ In Unity:
 4. Enter your repository URL:
 
 ```text
-https://github.com/Ege-Mert/unity-auto-reload.git
+https://github.com/EgoraWyn/unity-auto-reload.git
 ```
 
 ### Local Package
